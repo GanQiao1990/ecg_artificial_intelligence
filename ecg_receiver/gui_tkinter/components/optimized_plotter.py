@@ -66,6 +66,7 @@ class OptimizedECGPlotter:
 
         self._y_span_mv = 2.0
         self._y_center_mv = 0.0
+        self._display_clipped = False
 
         width_inches = max(1.0, width / 100.0)
         height_inches = max(1.0, height / 100.0)
@@ -155,14 +156,22 @@ class OptimizedECGPlotter:
         return (uv / 1000.0).astype(np.float32)
 
     def _medical_y_limits(self, y_mv: np.ndarray) -> Tuple[float, float]:
-        """Fixed gain window snapped to 0.5 mV major grid, centered on baseline."""
+        """Robust fixed-gain window; isolated motion spikes must not shrink QRS.
+
+        The 0.5th/99.5th percentiles set the visible range. Values outside that
+        range are clipped by the axes and reported in the metric overlay rather
+        than being allowed to rescale the entire clinical trace.
+        """
         if y_mv.size == 0:
+            self._display_clipped = False
             half = self._y_span_mv
             return -half, half
 
         center = float(np.median(y_mv))
-        ptp = float(np.ptp(y_mv))
-        half = max(0.5, math.ceil(max(ptp * 0.85, 0.5) / AMP_MAJOR_MV) * AMP_MAJOR_MV)
+        robust_min = float(np.percentile(y_mv, 0.5))
+        robust_max = float(np.percentile(y_mv, 99.5))
+        robust_ptp = max(robust_max - robust_min, 0.05)
+        half = max(0.5, math.ceil(max(robust_ptp * 0.6, 0.5) / AMP_MAJOR_MV) * AMP_MAJOR_MV)
         half = min(half, 4.0)
         self._y_center_mv = center
         self._y_span_mv = half
@@ -170,6 +179,9 @@ class OptimizedECGPlotter:
         y_max = math.ceil((center + half) / AMP_MAJOR_MV) * AMP_MAJOR_MV
         if y_max - y_min < 1.0:
             y_min, y_max = center - 0.5, center + 0.5
+        self._display_clipped = bool(
+            float(np.min(y_mv)) < y_min or float(np.max(y_mv)) > y_max
+        )
         return y_min, y_max
 
     def set_paper_speed(self, mm_s: float) -> None:
@@ -220,6 +232,14 @@ class OptimizedECGPlotter:
             "rhythm_color": _TOKEN_COLORS.get(raw.get("rhythm_color_token"), TEXT_GRAY),
             "signal_quality_label": raw.get("signal_quality_label", "Awaiting data"),
             "signal_quality_color": _TOKEN_COLORS.get(raw.get("signal_quality_color_token"), TEXT_GRAY),
+            "quality_flags": raw.get("quality_flags", []),
+            "quality_reasons_cn": raw.get("quality_reasons_cn", []),
+            "quality_reason": raw.get("quality_reason"),
+            "robust_peak_to_peak": raw.get("robust_peak_to_peak", 0.0),
+            "baseline_drift": raw.get("baseline_drift", 0.0),
+            "baseline_drift_ratio": raw.get("baseline_drift_ratio", 0.0),
+            "local_noise_ratio": raw.get("local_noise_ratio", 0.0),
+            "extreme_outlier_count": raw.get("extreme_outlier_count", 0),
             "peak_to_peak": raw.get("peak_to_peak", 0.0),
             "peak_to_peak_mv": ptp_mv,
             "mean": raw.get("mean", 0.0),
@@ -262,6 +282,7 @@ class OptimizedECGPlotter:
             f"Quality {quality}",
             f"PP  {ptp:.2f} mV" if ptp else "PP  -- mV",
             f"Fs  {fs:.0f} Hz",
+            *(["Range clipped — check electrodes"] if self._display_clipped else []),
         ])
 
     def update_data(self, new_data: List[float], sample_rate: Optional[float] = None):

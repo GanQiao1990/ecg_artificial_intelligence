@@ -78,5 +78,6 @@ def test_tachycardic_clean_demo_does_not_false_positive_t_wave(bpm):
     assert metrics["heart_rate_method"] == "qrs_peaks"
     assert metrics["qrst_status"] in {"normal", "unavailable"}
     assert "t_wave_discordance" not in metrics["qrst_findings"]
-    assert metrics["t_wave_polarity"] in {"uncertain", "concordant", "mixed"}
+    # A Fair mains flag now blocks QRST entirely; unavailable returns unknown.
+    assert metrics["t_wave_polarity"] in {"unknown", "uncertain", "concordant", "mixed"}
     assert metrics["qrst_scope"] in {"limited", "unavailable"}

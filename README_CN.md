@@ -61,6 +61,8 @@
 3. **FFT 带通滤波**（`filter_ecg_band`）：0.5–40 Hz 保留 ECG 能量带，反射填充抑制边缘伪影。
 4. **市电干扰检测与陷波**（`detect_mains_interference`）：50/60 Hz 频点需同时满足 ① 谱峰/邻域中位数 > 6×；② 峰值幅度 ≥ **18 µV**（防止 QRS 谐波梳在 ~60 Hz 形成的 ~12 µV 细线被误判为市电）。命中后记录 `mains_interference_hz`，质量评级封顶 Fair。
 5. **高频噪声占比**（`hf_noise_ratio`）：>40 Hz 谱功率占比，供 LLM 评估信号可信度。
+6. **稳健质量标记**：用 1 秒分块中位数检测基线漂移，用最差分块/中位差分噪声检测局部噪声爆发，用 0.5/99.5 分位稳健幅值检测孤立极端跳变。只靠全窗信噪比会把“单个大幅运动伪差”误判为 Excellent。输出 `quality_flags` 与 `quality_reasons_cn`，并据此限制质量等级。
+7. **稳健显示缩放**：Web 与 Tkinter 均按稳健分位范围显示并保留 1 mV 校准脉冲；孤立尖峰被裁剪并明确标注，不再把整段 QRS 压成“一大团”。
 
 ### 心率检测与计算
 
@@ -70,6 +72,7 @@
    - **谐波伪迹**：包络中存在比检测 RR 更快的周期成分（比值 1.7–3.2），典型为肌颤/电极运动伪差梳状脉冲，R 峰不应期可能按二分之一或三分之一间隔欠采样；
    - **T 波双计**：被检峰中约 25–75% 为宽峰（T 波落在不应期外被计为心搏）；
    - 命中后回退到 **0.5–3 Hz 心脏成分自相关估计**（`slow_component`，`heart_rate_method_detail` 通常为 `acf`）。此时低频率峰可能是 P/T 波或伪差振铃，不能作为 RR 节律证据，因此节律报告为 **Undetermined**，`rr_variability` 置空。
+   - 若已检测到伪差签名但窗口太短或低频估计不可用，心率报告为 `artifact_unresolved`、`heart_rate_bpm=null`，不再把伪差峰或同源固件心率当作可用值。
 4. **回退置信度**：归一化自相关峰输出为 `heart_rate_acf_correlation`，并映射为 `heart_rate_confidence`（≥0.25 高 / ≥0.10 中 / 更低为低）；低置信度时质量降为 Poor，所有回退修正信号质量最高仅 Fair。`artifact_period_sec` 输出检测到的周期伪差间隔。
 5. **心率分区**（`hr_zone`，成人静息参考）：<50 严重心动过缓 / 50–60 心动过缓(偏低) / 60–100 正常 / 100–120 窦性心动过速可能 / 120–150 心动过速 / >150 严重心动过速；输出 `heart_rate_zone`、中文标签与异常标志。
 6. **来源融合**（`resolve_heart_rate`）：固件 `hr` 字段与算法心率一致时融合；一般情况下大幅不一致优先相信固件心率作为采样率兜底，**但伪差修正触发时例外**——固件心率同样来自受污染前端信号，不能推翻已修正的低频心率。`heart_rate_source` 记录实际取值来源。
@@ -84,9 +87,10 @@
 同时满足以下条件才输出 QRST 结果：
 
 - 心率方法为 `qrs_peaks`，即 R 峰序列可信；
-- 至少有 3 个完整心搏可用于中位数统计；
-- 信号质量不是 Poor / No signal；
-- 周期性伪差回退未触发。
+- 未触发周期性伪差或 T 波双计签名；
+- 信号质量为 Good 或 Excellent（Fair 也不再进入形态学评估）；
+- 至少采集 **6 秒**，以便覆盖足够心搏并避免启动阶段误判；
+- 至少有 5 个候选 R 峰、3 个完整心搏可用于中位数统计。
 
 如果触发了 `slow_component` 伪差回退，检测到的峰不再是可靠 QRS 证据，因此输出固定为：`qrst_status=unavailable`、`qrst_reason=artifact_or_non_qrs_rate_method`。这是刻意设计的安全行为：宁可不评估，也不把伪差解释成心室复极异常。
 
@@ -128,7 +132,7 @@
 
 ### 送入 LLM 的结构化指标
 
-`preprocess_for_llm` 将全部计算字段（心率/方法/分区/节律 CV/质量/市电/高频噪声/QRS 数/QRST 筛查/滤波后波形片段）序列化进 prompt，LLM 被要求直接采用系统心率、勿自行重算；QRST 只能按单导联筛查证据使用，并在信号质量差或 `unavailable` 时降低 confidence、禁止臆测形态。
+`preprocess_for_llm` 将全部计算字段（心率/方法/分区/节律 CV/质量/质量原因/市电/高频噪声/QRS 数/QRST 筛查/滤波后波形片段）序列化进 prompt。Web AI 路径与实时界面使用同一 `uv_per_count`，避免把原始计数直接当成 µV。LLM 被要求直接采用系统心率、勿自行重算；QRST 只能按单导联筛查证据使用，并在信号质量差或 `unavailable` 时降低 confidence、禁止臆测形态。若 `quality_flags` 含基线漂移、局部噪声、极端幅值或周期性伪差，不得把 RR 不齐解释为房颤/房早，应建议重复测量和 12 导联/Holter 确认。
 
 ## 推荐界面
 
@@ -299,6 +303,19 @@ DATA,1234567890,1024,512,75,OK
 - 确认固件输出格式  
 - 重新 Connect 并等待 5–10 秒  
 
+### 实测波形变成“一大团”，demo 却正常
+
+这通常不是 QRS 真正变成一团，而是孤立运动/电极伪差把整个滚动窗口的自动缩放拉得很小。当前版本已改为稳健缩放：正常 QRS 保持临床增益，极端尖峰被裁剪并显示 `Amplitude clipped`。若仍出现，请：
+
+1. 暂停测量，检查贴片是否翘起、皮肤是否干燥、导线是否拉扯；
+2. 用酒精清洁皮肤并待干后重新贴片，避免跨肌肉/关节位置；
+3. 静止 10 秒以上，确认质量达到 Good/Excellent 后再分析；
+4. 若周期性尖峰持续存在，保存 CSV 并检查供电、地线、USB 屏蔽与采样率。
+
+### 质量为 Fair 且基线漂移，是否提示房颤或房早
+
+不能据此诊断。Fair + `baseline_drift` / `local_noise` / `periodic_artifact` 表示 RR 证据不可信；当前 QRST 会固定返回 `unavailable`，AI 也被要求不得把伪差性 RR 不齐解释为房颤/房早。应重新测量，并由 12 导联心电图或 Holter 确认。
+
 ### AI 判读失败
 
 - 检查 API Key 与 URL  
@@ -321,17 +338,20 @@ ecg_artificial_intelligence/
 ├── launch_modern_gui.py          # 现代诊断界面入口
 ├── ecg_receiver/
 │   ├── core/
-│   │   ├── ecg_signal.py         # 采样率校准、R峰、心率（核心）
+│   │   ├── ecg_signal.py         # 采样率校准、R峰、心率、质量门控（核心）
 │   │   ├── llm_diagnosis.py      # 多模型 AI 判读
 │   │   ├── serial_handler.py     # 串口通信
 │   │   └── circular_buffer.py    # 环形缓冲
 │   └── gui_tkinter/              # 临床诊断 UI
+├── static/ecg_display.js         # Web 稳健显示缩放
 └── README_CN.md                  # 本说明
 ```
 
 ## 验证命令
 
 ```bash
+python -m pytest tests/ -q
+node tests/test_ecg_display.js
 python -m py_compile ecg_receiver/core/ecg_signal.py
 python -m py_compile ecg_receiver/gui_tkinter/components/optimized_plotter.py
 python -m py_compile ecg_receiver/core/llm_diagnosis.py

@@ -270,7 +270,8 @@ class ECGStateManager:
 
         processed = self.diagnosis_client.preprocess_ecg_data(
             ecg_data, sample_rate=effective_rate,
-            device_hr_bpm=self.demo_bpm if self.demo_mode else None,
+            device_hr_bpm=self.demo_bpm if self.demo_mode else self.last_device_hr_bpm,
+            uv_per_count=self.uv_per_count,
         )
         result = self.diagnosis_client.diagnose_heart_condition(processed, patient_info)
         self.last_diagnosis = result
@@ -443,6 +444,14 @@ def ecg_stream():
             "rr_variability": metrics.get("rr_variability"),
             "signal_quality_label": metrics.get("signal_quality_label"),
             "signal_quality_color_token": metrics.get("signal_quality_color_token"),
+            "quality_flags": metrics.get("quality_flags", []),
+            "quality_reasons_cn": metrics.get("quality_reasons_cn", []),
+            "quality_reason": metrics.get("quality_reason"),
+            "robust_peak_to_peak": metrics.get("robust_peak_to_peak"),
+            "baseline_drift_uv": metrics.get("baseline_drift"),
+            "baseline_drift_ratio": metrics.get("baseline_drift_ratio"),
+            "local_noise_ratio": metrics.get("local_noise_ratio"),
+            "extreme_outlier_count": metrics.get("extreme_outlier_count"),
             "peak_to_peak_mv": (metrics.get("peak_to_peak") or 0) / 1000.0,
             "sample_rate_hz": metrics.get("sample_rate_hz", effective_rate),
             "device_hr_bpm": metrics.get("device_hr_bpm"),

@@ -524,3 +524,106 @@ Verification:
 6. **Real validation is negative rather than positive.** The available real
    measurements are artifact-dominated and correctly yield unavailable QRST;
    abnormal-path validation is therefore synthetic, not clinical ground truth.
+
+---
+
+## 2026-12-07 — 实测大团波形、质量跳变与 QRST 不可评估诊断
+
+### 目标与深层问题
+- 用户报告：demo 波形正常，贴片未明显移动时实测仍常出现“一大团”异常波形；质量在
+  Fair/Good/Excellent 间跳变；Fair 且基线漂移时会被提示警惕房颤/频发房性早搏。
+- 直接任务：定位并修复项目内可复现的显示、质量判定、QRST 门控或单位传递缺陷。
+- 深层问题：**当前界面是否把“采集伪差/显示缩放问题”与“真实节律异常”混在了一起，
+  以及质量标签是否真的能阻止不可信波形进入形态学判读？**
+- 不扩大范围：不实现房颤/房早诊断，不把单导联算法升级为临床确诊工具。
+
+### 假设（执行前）
+- H1：Web Canvas 用整个滚动窗口的 min/max 自动缩放；单个高幅伪差会把正常 QRS
+  压成“一团”。若成立，固定临床增益或稳健分位缩放应消除该显示症状。
+- H2：质量指标使用全窗 peak-to-peak 与端点基线漂移，可能被局部大伪差抬高或被
+  窗口位置掩盖，无法反映局部坏段。若成立，分窗/局部指标应能稳定识别坏段。
+- H3：QRST 门控允许 Fair 且 `qrs_peaks`，基线漂移或局部噪声下仍可能输出形态
+  结果。若成立，增加质量原因/坏段门控后应返回 unavailable。
+- H4：Web AI 路径可能未把 `uv_per_count` 传入 `preprocess_for_llm`，导致实测与
+  demo 单位不一致。若成立，同一原始数据经 Web AI 与 live metrics 的质量/QRST
+  会不同。
+- H5：实测 CSV 的 ~4 Hz 窄脉冲串是采集伪差而非 QRS；软件只能标记不可评估，不能
+  据此诊断房颤/房早。
+
+### 证据来源与范围
+- 代码：`ecg_signal.py`、`web_app.py`、`templates/index.html`、
+  `ecg_receiver/gui_tkinter/components/optimized_plotter.py`、现有测试与 DEBUG 记录。
+- 数据：`data/imported_20261128/ecg_measurement_win_1..6.csv`（既有、脱敏 manifest，
+  原始 CSV 不提交）及现有 demo 合成信号。
+- 仅修改显示/质量/QRST/单位传递中能被测试证实的部分；保留原始数据和临床安全边界。
+
+### 成功标准
+1. 至少一条命令可重复判出用户症状（局部伪差导致波形缩放塌缩、质量误判或 QRST 越门）。
+2. 修复后同一回归测试由红转绿，既有 50–140 bpm 与伪差回退测试不退化。
+3. Web live metrics 与 AI preprocessing 对同一实测单位一致；坏信号下 QRST 明确不可评估。
+4. 输出能区分“显示伪差/采集质量差”和“真实节律异常”的操作建议。
+
+### 风险与停止条件
+- 风险：固定增益可能裁剪真正高幅 QRS；分窗阈值可能误伤真实心律；更改质量口径
+  可能影响既有 synthetic 结果；单导联无法确诊房颤/房早。
+- 停止条件：若真实数据与代码无法复现症状，则停止猜测，向用户索取带时间戳的实时
+  录屏/CSV；若需要改硬件固件或贴片方案，明确列为未执行项。
+
+### 执行观察与假设判定
+- H1 已证实：`templates/index.html` 原来用全窗 min/max 计算增益；单个 5 mV 尖峰会把
+  正常 QRS 压扁。新增 `static/ecg_display.js` 后，同一输入保持 10 mm/mV，只将尖峰
+  裁剪并标记 `clipped=true`。Tkinter 同步改用 0.5/99.5 分位范围。
+- H2 已证实：修复前，clean demo + 单个 5 mV 尖峰、600 µV/0.3 Hz 基线漂移、1 秒
+  250 µV 噪声爆发均被评 Excellent。修复后分别因 `extreme_amplitude`、
+  `baseline_drift`、`local_noise` 降为 Fair/Poor，QRST 全部 unavailable。
+- H3 已证实：真实 win_1 的 2 秒子窗修复前可出现 `qrst_status=borderline`；现在
+  2 秒周期伪差窗标记 `periodic_artifact`、`artifact_unresolved`、QRST unavailable。
+- H4 已证实：win_4 原始计数直接送 AI 预处理时 `signal_quality=No signal`、
+  `peak_to_peak=21.0`；live 为 Fair、256.2 µV。Web/Tkinter 现均传递
+  `uv_per_count=12.2`，六个文件实测 `units=ok`。
+- H5 保持开放：六个真实文件均含约 3.7–4.1 Hz 窄脉冲串，算法按伪差处理；没有同步
+  血氧/监护仪或医师标注，不能把低频心率估计当作临床确诊。
+
+### 实施决策
+- 质量评级增加稳健幅值、1 秒分块基线漂移、最差/中位局部差分噪声与极端幅值计数；
+  保留原 SNR 作为补充，不再让单一全窗指标决定 Good/Excellent。
+- 伪差签名最早在 2 秒即可标记；若 3 秒低频回退不可用，心率报告
+  `artifact_unresolved` / `null`，避免把候选峰或同源固件心率当可用值。
+- QRST 仅允许 Good/Excellent、无伪差签名、≥6 秒、≥5 个候选 R 峰；Fair 不再进入
+  形态学评估。
+- LLM prompt 明确禁止把基线漂移/局部噪声/周期伪差下的 RR 不齐解释为房颤或房早。
+
+### 验证结果（已执行）
+- `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/.local/bin/pytest tests/ -q -p no:cacheprovider`
+  → **22 passed in 0.47s**。
+- `node tests/test_ecg_display.js` → **4 checks passed**。
+- `py_compile`（ecg_signal、llm_diagnosis、optimized_plotter、main_window_modern、
+  web_app）与 `node --check`、`git diff --check` 全部通过。
+- 六个真实 CSV：win_1/2/4/5/6 = Fair，win_3 = Poor；全部
+  `qrst_status=unavailable`，质量标记含 `periodic_artifact`，live/AI 单位一致。
+- Flask test client：demo stream = 72 bpm / Excellent / normal；真实 win_4 stream =
+  Fair / periodic_artifact / slow_component / QRST unavailable。
+- 浏览器验证：demo 正常；注入 5 mV 尖峰后增益不变且 clipped；手工注入
+  `artifact_unresolved` 指标后显示 Artifact / HR unavailable / QRST N/A。
+- 100 次 clean demo 指标计算平均 **6.52 ms/次**。
+- 证据工件：`/root/.hermes/cache/scratch/ecg_quality_probe/probe.json`、
+  `/root/.hermes/cache/scratch/ecg_verify.py`、`/root/.hermes/cache/scratch/ecg_web_smoke.py`。
+
+### 对抗式审查
+1. **非常短暂的噪声仍可能漏标。** 1 秒分块对 <0.1 秒低幅爆发不敏感；极端高幅尖峰
+   可由幅值离群捕获，但低幅短爆发需依赖实际 CSV/录屏复核。当前阈值未做临床验证。
+2. **市电检测存在保守误报。** clean demo 100/120 bpm 曾触发 mains 标记，QRST 因此
+   不可用；这是安全性降低而非漏诊，但仍可能影响可用性，后续应独立改进窄带检测。
+3. **稳健显示会裁剪真正高幅波形。** 若真实 QRS 本身超出显示范围，会显示 clipped；
+   校准脉冲和提示可识别，但不能替代调整增益/医师判断。
+4. **没有硬件金标准。** 真实数据支持“伪差主导”，不支持房颤/房早诊断，也不证明低频
+   心率就是真实心率。
+5. **更简单方案不足。** 仅提高 SNR 阈值或仅固定显示增益都无法同时解决局部坏段、
+   单位错误和 QRST 越门，因此保留分层质量标记与显式门控。
+
+### 执行结论
+- 用户报告对应的软件缺陷已复现并修复；真实数据回放、回归测试和浏览器路径均通过。
+- 合并前无未解决测试失败。剩余风险主要是硬件层伪差与算法阈值临床验证，不属于本次
+  代码修复可消除范围。
+- 下一步：用户重新贴片实测并保存 CSV；若仍出现周期尖峰，应检查电极/皮肤/导线/
+  供电/地线，而非据此判断房颤或房早。

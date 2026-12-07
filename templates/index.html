@@ -583,6 +583,7 @@ body {
 
 <div id="toastWrap"></div>
 
+<script src="{{ url_for('static', filename='ecg_display.js') }}"></script>
 <script>
 // ── State ──────────────────────────────────────────────────
 let demoActive = false;
@@ -702,16 +703,16 @@ function drawECG() {
     return;
   }
 
-  let minV = Infinity, maxV = -Infinity;
-  for (const v of ecgData) { if (v < minV) minV = v; if (v > maxV) maxV = v; }
-  const ptp = maxV - minV || 1;
-  const ptpPx = ptp * GAIN * PX_PER_MM;
-  let effectiveGain = GAIN;
-  if (ptpPx > h * 0.82) {
-    effectiveGain = (h * 0.82) / (ptp * PX_PER_MM);
-  }
-  const center = (maxV + minV) / 2;
+  const display = ECGDisplay.computeDisplayScale(ecgData, h, GAIN, PX_PER_MM);
+  const effectiveGain = display.effectiveGain;
+  const center = display.center;
   const yOffset = baselineY - center * effectiveGain * PX_PER_MM;
+
+  if (display.clipped) {
+    ctx.fillStyle = '#b42318';
+    ctx.font = '9px "Segoe UI", sans-serif';
+    ctx.fillText('Amplitude clipped — check electrodes / motion', 8, 14);
+  }
 
   ctx.strokeStyle = '#12315e';
   ctx.lineWidth = 1.6;
@@ -753,7 +754,7 @@ function drawECG() {
       `Quality ${(m.signal_quality_label || '--').substring(0, 12)}`,
       `PP  ${((m.peak_to_peak_mv) || 0).toFixed(2)} mV`,
       `Fs  ${(m.sample_rate_hz || sampleRate).toFixed(0)} Hz`,
-      m.heart_rate_method && m.heart_rate_method !== 'qrs_peaks' ? 'Method LF-est' : null,
+      m.heart_rate_method && m.heart_rate_method !== 'qrs_peaks' ? `Method ${m.heart_rate_method === 'artifact_unresolved' ? 'Artifact' : 'LF-est'}` : null,
     ].filter(Boolean);
     const boxW = 148, boxH = lines.length * 11 + 8;
     const boxX = w - boxW - 8, boxY = 6;
@@ -801,7 +802,10 @@ function updateStats(m) {
 
   const qTok = m.signal_quality_color_token || 'gray';
   setVal('statQuality', m.signal_quality_label || '--', TOKEN_COLOR[qTok] || null);
-  document.getElementById('statQualitySub').textContent = m.mains_interference_hz ? `${m.mains_interference_hz} Hz mains` : (m.hf_noise_ratio > 0.4 ? `HF share ${(m.hf_noise_ratio * 100).toFixed(0)}%` : '');
+  const qualityReasons = Array.isArray(m.quality_reasons_cn) ? m.quality_reasons_cn : [];
+  document.getElementById('statQualitySub').textContent = qualityReasons.length
+    ? qualityReasons.join(' · ')
+    : (m.mains_interference_hz ? `${m.mains_interference_hz} Hz mains` : (m.hf_noise_ratio > 0.4 ? `HF share ${(m.hf_noise_ratio * 100).toFixed(0)}%` : ''));
 
   // Method tile
   const method = m.heart_rate_method || '';
@@ -821,6 +825,10 @@ function updateStats(m) {
     methodEl.textContent = 'R-peaks';
     methodEl.style.color = '#22c55e';
     methodSub.textContent = 'QRS detection';
+  } else if (method === 'artifact_unresolved') {
+    methodEl.textContent = 'Artifact';
+    methodEl.style.color = '#f59e0b';
+    methodSub.textContent = 'HR unavailable';
   } else {
     methodEl.textContent = '--';
     methodEl.style.color = '';
@@ -829,6 +837,9 @@ function updateStats(m) {
   const mChip = document.getElementById('hrMethodChip');
   if (method === 'slow_component') {
     mChip.textContent = 'LF estimate ⚠';
+    mChip.className = 'chip chip-warn';
+  } else if (method === 'artifact_unresolved') {
+    mChip.textContent = 'HR N/A ⚠';
     mChip.className = 'chip chip-warn';
   } else if (method === 'device') {
     mChip.textContent = 'Device HR';
@@ -875,6 +886,9 @@ function renderSignalAlerts(m) {
     const conf = m.heart_rate_confidence ? `, ${m.heart_rate_confidence} confidence` : '';
     alerts.push({ cls: 'warn', text: `HR estimated from low-frequency component — periodic artifact in QRS band${period}${conf}` });
   }
+  if (m.heart_rate_method === 'artifact_unresolved') {
+    alerts.push({ cls: 'warn', text: 'Heart rate withheld — candidate peaks are dominated by artifact' });
+  }
   if (m.qrst_status === 'abnormal' || m.qrst_status === 'borderline') {
     const detail = Array.isArray(m.qrst_findings_cn) && m.qrst_findings_cn.length ? ` — ${m.qrst_findings_cn.join('；')}` : '';
     alerts.push({ cls: m.qrst_status === 'abnormal' ? 'warn' : 'info', text: `QRST screening: ${m.qrst_status_label}${detail}` });
@@ -884,7 +898,13 @@ function renderSignalAlerts(m) {
   }
   const qTok = m.signal_quality_color_token;
   if (qTok === 'yellow' || qTok === 'red') {
-    alerts.push({ cls: qTok === 'red' ? 'warn' : 'info', text: `Signal quality: ${m.signal_quality_label || 'reduced'} — check electrode contact` });
+    const reasons = Array.isArray(m.quality_reasons_cn) && m.quality_reasons_cn.length
+      ? ` — ${m.quality_reasons_cn.join('；')}`
+      : '';
+    alerts.push({ cls: qTok === 'red' ? 'warn' : 'info', text: `Signal quality: ${m.signal_quality_label || 'reduced'}${reasons} — check electrode contact` });
+  }
+  if (m.qrst_status === 'unavailable' && (qTok === 'yellow' || qTok === 'red')) {
+    alerts.push({ cls: 'info', text: 'QRST and rhythm assessment withheld — repeat after a stable trace' });
   }
   if (alerts.length) {
     wrap.innerHTML = alerts.map(a => `<span class="alert-chip ${a.cls}">⚠ ${a.text}</span>`).join('');

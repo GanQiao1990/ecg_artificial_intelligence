@@ -58,6 +58,7 @@ class DiagnosisWorker:
         error_callback=None,
         sample_rate=None,
         device_hr_bpm=None,
+        uv_per_count=1.0,
     ):
         self.diagnosis_client = diagnosis_client
         self.ecg_data = ecg_data
@@ -66,6 +67,7 @@ class DiagnosisWorker:
         self.error_callback = error_callback
         self.sample_rate = sample_rate
         self.device_hr_bpm = device_hr_bpm
+        self.uv_per_count = uv_per_count
     
     def start(self):
         """Start diagnosis in background thread"""
@@ -75,6 +77,7 @@ class DiagnosisWorker:
                     self.ecg_data,
                     sample_rate=getattr(self, "sample_rate", None),
                     device_hr_bpm=getattr(self, "device_hr_bpm", None),
+                    uv_per_count=getattr(self, "uv_per_count", 1.0),
                 )
                 diagnosis = self.diagnosis_client.diagnose_heart_condition(processed_data, self.patient_info)
                 if self.callback:
@@ -1629,6 +1632,7 @@ class ModernECGMainWindow:
             error_callback=self.on_diagnosis_error,
             sample_rate=effective_rate,
             device_hr_bpm=self._latest_device_hr,
+            uv_per_count=self.ecg_plot.uv_per_count,
         )
         self.diagnosis_worker.start()
         

@@ -286,6 +286,77 @@ def hf_noise_ratio(data_uv: np.ndarray, sample_rate: float, cutoff_hz: float = 4
     return float(power[freqs > cutoff_hz].sum() / total)
 
 
+_QUALITY_REASONS_CN = {
+    "baseline_drift": "基线漂移",
+    "local_noise": "局部噪声/运动伪差",
+    "extreme_amplitude": "极端幅值跳变",
+    "low_snr": "信噪比不足",
+    "periodic_artifact": "周期性伪差",
+    "mains_interference": "市电干扰",
+}
+
+
+def _robust_quality_components(
+    data_uv: np.ndarray, sample_rate: float
+) -> Dict[str, Any]:
+    """Describe artifact mechanisms that a whole-window SNR can hide.
+
+    Peak-to-peak and endpoint medians are vulnerable to a single large motion
+    spike or to drift that happens to start and end at the same voltage. Use
+    robust amplitude, one-second block medians, and the worst local derivative
+    noise instead. These are quality flags, not rhythm evidence.
+    """
+    if data_uv.size == 0:
+        return {
+            "robust_peak_to_peak": 0.0,
+            "baseline_drift": 0.0,
+            "baseline_drift_ratio": 0.0,
+            "local_noise_ratio": 0.0,
+            "extreme_outlier_count": 0,
+        }
+
+    values = np.asarray(data_uv, dtype=np.float64)
+    center = float(np.median(values))
+    robust_ptp = float(
+        np.percentile(values, 99.5) - np.percentile(values, 0.5)
+    )
+
+    window = max(20, int(round(sample_rate)))
+    min_block = max(20, window // 2)
+    blocks = [
+        values[i : i + window]
+        for i in range(0, values.size, window)
+        if values[i : i + window].size >= min_block
+    ]
+    if blocks:
+        block_medians = np.asarray(
+            [float(np.median(block)) for block in blocks], dtype=np.float64
+        )
+        baseline_drift = float(np.ptp(block_medians))
+        local_noise = np.asarray(
+            [float(np.std(np.diff(block))) for block in blocks], dtype=np.float64
+        )
+        typical_noise = float(np.median(local_noise))
+        worst_noise = float(np.max(local_noise))
+    else:
+        baseline_drift = 0.0
+        typical_noise = 0.0
+        worst_noise = 0.0
+
+    local_noise_ratio = worst_noise / max(typical_noise, 1.0)
+    extreme_threshold = max(3.0 * robust_ptp, 100.0)
+    extreme_outlier_count = int(
+        np.count_nonzero(np.abs(values - center) > extreme_threshold)
+    )
+    return {
+        "robust_peak_to_peak": robust_ptp,
+        "baseline_drift": baseline_drift,
+        "baseline_drift_ratio": baseline_drift / max(robust_ptp, 1.0),
+        "local_noise_ratio": float(local_noise_ratio),
+        "extreme_outlier_count": extreme_outlier_count,
+    }
+
+
 def detect_r_peaks(data: np.ndarray, sample_rate: float) -> List[int]:
     """
     R-peak detection with baseline removal, polarity handling, and refractory NMS.
@@ -697,6 +768,7 @@ def _analyze_qrst_morphology(
     quality_label: str,
     quality_token: str,
     rr_cv: Optional[float],
+    artifact_signature: bool = False,
 ) -> Dict[str, Any]:
     """
     Conservative single-lead QRST morphology screening.
@@ -705,11 +777,13 @@ def _analyze_qrst_morphology(
     It reports robust median measurements and simple warnings only when ordinary
     QRS peak evidence is trustworthy.
     """
-    if rate_method != "qrs_peaks":
+    if artifact_signature or rate_method != "qrs_peaks":
         return _qrst_unavailable_result("artifact_or_non_qrs_rate_method")
-    if quality_label in {"No signal", "Poor"} or quality_token in {"gray", "red"}:
+    if quality_label not in {"Good", "Excellent"} or quality_token != "green":
         return _qrst_unavailable_result("insufficient_signal_quality")
-    if len(peaks) < 4:
+    if filtered_uv.size < int(6.0 * sample_rate):
+        return _qrst_unavailable_result("insufficient_duration")
+    if len(peaks) < 5:
         return _qrst_unavailable_result("insufficient_qrs_beats")
 
     fs = float(sample_rate)
@@ -999,6 +1073,14 @@ def compute_ecg_metrics(
             "rhythm_color_token": "gray",
             "signal_quality_label": "Awaiting data",
             "signal_quality_color_token": "gray",
+            "quality_flags": [],
+            "quality_reasons_cn": [],
+            "quality_reason": None,
+            "robust_peak_to_peak": 0.0,
+            "baseline_drift": 0.0,
+            "baseline_drift_ratio": 0.0,
+            "local_noise_ratio": 0.0,
+            "extreme_outlier_count": 0,
             "peak_to_peak": 0.0,
             "mean": 0.0,
             "std": 0.0,
@@ -1053,8 +1135,11 @@ def compute_ecg_metrics(
     #       NMS undersamples at about half or one-third rate (motion/tremor spikes);
     #   (b) t_wave_alt: ~half the detected peaks are broad (T-waves counted as
     #       beats because they land just outside the refractory window).
-    # In either case the 0.5-3 Hz cardiac component is the trustworthy rate source.
-    if computed_bpm and arr.size >= int(sample_rate * 3):
+    # The signature is recorded as soon as 2 s are available so quality and QRST
+    # gating do not wait for the longer fallback window. The 0.5-3 Hz cardiac
+    # component is used for rate only when at least 3 s support that estimator.
+    artifact_signature_detected = False
+    if computed_bpm and arr.size >= int(sample_rate * 2):
         median_rr = 60.0 / computed_bpm
         envelope = np.abs(_remove_baseline(filtered_uv, sample_rate))
         short_period = _envelope_short_period(envelope, sample_rate)
@@ -1065,7 +1150,8 @@ def compute_ecg_metrics(
             artifact_period_sec = short_period
         broad_frac = _broad_peak_fraction(envelope, peaks, sample_rate)
         t_wave_alt = 0.25 <= broad_frac <= 0.75
-        if harmonic_env or t_wave_alt:
+        artifact_signature_detected = harmonic_env or t_wave_alt
+        if artifact_signature_detected and arr.size >= int(sample_rate * 3):
             slow_bpm, slow_cv, slow_peaks, slow_info = _slow_component_rate(
                 filtered_uv, sample_rate
             )
@@ -1113,37 +1199,74 @@ def compute_ecg_metrics(
                     hr_source = "computed"
                 rhythm_label, rhythm_token = rhythm_from_cv(rr_cv)
 
+    # A detected artifact signature without a supported low-frequency fallback
+    # means the candidate peaks are not QRS evidence. Do not present their rate
+    # (or firmware HR from the same contaminated frontend) as a usable value.
+    if artifact_signature_detected and rate_method == "qrs_peaks":
+        computed_bpm = None
+        rr_cv = None
+        final_bpm = None
+        hr_source = "unknown"
+        rate_method = "artifact_unresolved"
+        heart_rate_confidence = "low"
+        rhythm_label, rhythm_token = "Undetermined", "gray"
+
     peak_to_peak = float(np.ptp(arr_uv))
     mean = float(np.mean(arr_uv))
     std = float(np.std(arr_uv))
     noise_proxy = float(np.std(np.diff(arr_uv))) if arr_uv.size > 1 else 0.0
     duration_sec = float(arr.size / sample_rate)
-
-    drift_window = max(1, arr_uv.size // 5)
-    baseline_drift = abs(
-        float(np.median(arr_uv[:drift_window]) - np.median(arr_uv[-drift_window:]))
-    )
+    quality_components = _robust_quality_components(arr_uv, sample_rate)
+    robust_ptp = quality_components["robust_peak_to_peak"]
+    baseline_drift = quality_components["baseline_drift"]
+    baseline_drift_ratio = quality_components["baseline_drift_ratio"]
+    local_noise_ratio = quality_components["local_noise_ratio"]
+    extreme_outlier_count = quality_components["extreme_outlier_count"]
     snr_proxy = peak_to_peak / max(noise_proxy, 1.0)
 
-    if peak_to_peak < 50.0:
-        quality_label, quality_token = "No signal", "gray"
-    elif snr_proxy >= 10 and baseline_drift <= peak_to_peak * 0.25:
-        quality_label, quality_token = "Excellent", "green"
-    elif snr_proxy >= 6 and baseline_drift <= peak_to_peak * 0.4:
-        quality_label, quality_token = "Good", "green"
-    elif snr_proxy >= 3:
-        quality_label, quality_token = "Fair", "yellow"
-    else:
-        quality_label, quality_token = "Poor", "red"
+    quality_flags: List[str] = []
+    if baseline_drift_ratio > 0.25:
+        quality_flags.append("baseline_drift")
+    if local_noise_ratio > 2.0:
+        quality_flags.append("local_noise")
+    if extreme_outlier_count > 0:
+        quality_flags.append("extreme_amplitude")
+    if snr_proxy < 6.0:
+        quality_flags.append("low_snr")
+    if artifact_signature_detected:
+        quality_flags.append("periodic_artifact")
+    if mains_hz is not None:
+        quality_flags.append("mains_interference")
 
-    # A harmonic-overcount correction means the QRS band is dominated by a
+    if peak_to_peak < 50.0 or robust_ptp < 50.0:
+        quality_label, quality_token = "No signal", "gray"
+    elif (
+        snr_proxy < 3.0
+        or baseline_drift_ratio > 0.8
+        or local_noise_ratio > 6.0
+    ):
+        quality_label, quality_token = "Poor", "red"
+    elif (
+        snr_proxy < 6.0
+        or baseline_drift_ratio > 0.35
+        or local_noise_ratio > 2.5
+        or extreme_outlier_count > 0
+    ):
+        quality_label, quality_token = "Fair", "yellow"
+    elif snr_proxy < 10.0 or baseline_drift_ratio > 0.20 or local_noise_ratio > 1.8:
+        quality_label, quality_token = "Good", "green"
+    else:
+        quality_label, quality_token = "Excellent", "green"
+
+    # A harmonic-overcount signature means the QRS band is dominated by a
     # periodic artifact train — the tracing cannot be called clean. Strong
     # mains interference likewise caps the grade at Fair.
     if harmonic_corrected and heart_rate_confidence == "low":
         quality_label, quality_token = "Poor", "red"
-    elif (harmonic_corrected or mains_hz is not None) and quality_token == "green":
+    elif (artifact_signature_detected or mains_hz is not None) and quality_token == "green":
         quality_label, quality_token = "Fair", "yellow"
 
+    quality_reasons_cn = [_QUALITY_REASONS_CN[flag] for flag in quality_flags]
     qrst_metrics = _analyze_qrst_morphology(
         filtered_uv,
         sample_rate,
@@ -1152,6 +1275,7 @@ def compute_ecg_metrics(
         quality_label,
         quality_token,
         rr_cv,
+        artifact_signature=artifact_signature_detected,
     )
     hr_zone_key, hr_zone_label, _, hr_abnormal = hr_zone(final_bpm)
 
@@ -1178,6 +1302,14 @@ def compute_ecg_metrics(
         "rhythm_color_token": rhythm_token,
         "signal_quality_label": quality_label,
         "signal_quality_color_token": quality_token,
+        "quality_flags": quality_flags,
+        "quality_reasons_cn": quality_reasons_cn,
+        "quality_reason": quality_flags[0] if quality_flags else None,
+        "robust_peak_to_peak": round(robust_ptp, 2),
+        "baseline_drift": round(baseline_drift, 2),
+        "baseline_drift_ratio": round(baseline_drift_ratio, 4),
+        "local_noise_ratio": round(local_noise_ratio, 3),
+        "extreme_outlier_count": extreme_outlier_count,
         "peak_to_peak": peak_to_peak,
         "mean": mean,
         "std": std,
@@ -1253,7 +1385,15 @@ def preprocess_for_llm(
         "mean_signal": round(metrics["mean"], 2),
         "std_signal": round(metrics["std"], 2),
         "peak_to_peak": round(metrics["peak_to_peak"], 2),
+        "robust_peak_to_peak": metrics.get("robust_peak_to_peak"),
+        "baseline_drift_uv": metrics.get("baseline_drift"),
+        "baseline_drift_ratio": metrics.get("baseline_drift_ratio"),
+        "local_noise_ratio": metrics.get("local_noise_ratio"),
+        "extreme_outlier_count": metrics.get("extreme_outlier_count"),
         "signal_quality": metrics["signal_quality_label"],
+        "quality_flags": metrics.get("quality_flags", []),
+        "quality_reasons_cn": metrics.get("quality_reasons_cn", []),
+        "quality_reason": metrics.get("quality_reason"),
         "waveform_snippet": [round(float(v), 1) for v in snippet[::decimation].tolist()],
         "clinical_note": (
             "Signal band-limited to 0.5-40 Hz"
@@ -1271,6 +1411,12 @@ def preprocess_for_llm(
                 "train; rate falls back to the 0.5-3 Hz cardiac component and "
                 "conflicting firmware HR is not allowed to override that correction."
                 if metrics.get("heart_rate_method") == "slow_component"
+                else ""
+            )
+            + (
+                " Heart rate is withheld because candidate peaks are artifact-dominated "
+                "and no reliable low-frequency estimate is available."
+                if metrics.get("heart_rate_method") == "artifact_unresolved"
                 else ""
             )
         ),
