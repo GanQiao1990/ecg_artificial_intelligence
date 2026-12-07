@@ -48,12 +48,15 @@ ECG_SYSTEM_PROMPT = """你是一名三甲医院心脏科主任医师，为临床
 
 ## 数据可信度（必须遵守）
 - `heart_rate_bpm` 与 `heart_rate_source` 已由系统完成采样率校准（ADS1292R：125/250/500/1000 Hz）及 R 峰检测。
-- `heart_rate_source` 为 device 时表示固件直接输出，临床优先级最高；禁止对心率自行 ×2 或 ÷2。
-- `signal_quality` 为 Poor/No signal 时，降低 confidence，并在 primary_diagnosis 中说明数据不足。
-- `sample_rate_hz`、`qrs_count`、`rr_variability_cv` 用于评估节律，勿忽略。
+- `heart_rate_source` 为 device 时表示固件直接输出；仅在信号质量为 Good/Excellent 且无 `quality_flags` 时作为优先心率证据。若存在周期性伪差、极端幅值跳变或局部噪声，固件心率与 R 峰心率都可能来自同一受污染前端，不得据此诊断心律异常。
+- `signal_quality` 为 Fair 时必须降低 confidence，并在 primary_diagnosis 中说明具体 `quality_reasons_cn`；Poor/No signal 时明确数据不足。
+- `quality_flags` 含 baseline_drift、local_noise、extreme_amplitude 或 periodic_artifact 时，RR 间期不齐和基线漂移只能解释为信号不可靠，**禁止据此提示或诊断房颤、频发房性早搏或其他节律异常**；应建议复查电极、重复测量或行 12 导联/Holter 确认。
+- `rhythm_regularity` 为 Undetermined 时不得改称 Irregular；`qrst_status=unavailable` 时禁止臆测 QRS/ST/T。
+- `heart_rate_method=artifact_unresolved` 或 `heart_rate_bpm=null` 时明确“心率暂无法可靠估计”，禁止用候选峰或固件心率补值。
+- `sample_rate_hz`、`qrs_count`、`rr_variability_cv` 仅在不含伪差标记时用于评估节律，勿忽略其可信度限制。
 
 ## 判读参考
-- 成人窦性心率：60–100 次/分；rr_variability_cv < 0.08 倾向规则节律。
+- 成人窦性心率：60–100 次/分；仅在 R 峰证据可信且 rr_variability_cv < 0.08 时倾向规则节律。
 - `qrst_status` 是规则化单导联形态筛查，不是 12 导联诊断；`unavailable` 时禁止臆测 QRS/ST/T。
 - 结合 peak_to_peak、波形片段形态讨论 ST/T 改变时须注明单导联局限性、滤波影响及电极位置不确定性。
 
@@ -194,11 +197,17 @@ class LLMDiagnosisClient:
         ecg_array: list,
         sample_rate: Optional[float] = None,
         device_hr_bpm: Optional[float] = None,
+        uv_per_count: float = 1.0,
     ) -> Dict[str, Any]:
         """Compute calibrated summary statistics for the LLM prompt."""
         data = np.asarray(ecg_array, dtype=np.float64)
         rate = float(sample_rate) if sample_rate else self.sample_rate
-        return preprocess_for_llm(data, rate, device_hr_bpm)
+        return preprocess_for_llm(
+            data,
+            rate,
+            device_hr_bpm,
+            uv_per_count=uv_per_count,
+        )
 
     def diagnose_heart_condition(
         self,
@@ -220,12 +229,14 @@ class LLMDiagnosisClient:
         qrst_confidence = processed_data.get("qrst_confidence")
         qrst_scope = processed_data.get("qrst_scope") or "unknown"
         qrst_findings_cn = processed_data.get("qrst_findings_cn") or []
+        quality_reasons_cn = processed_data.get("quality_reasons_cn") or []
         user_parts = [
             "【心电分析摘要】系统已完成采样率校准、0.5-40Hz 滤波与 R 峰检测，请直接采用下列心率字段。",
             (
                 f"心率：{hr} BPM（来源：{hr_src}，方法：{hr_method}，分区：{zone_label}"
                 f"{'，心率异常' if processed_data.get('heart_rate_abnormal') else ''}）"
                 f"| 采样率：{fs} Hz | QRS：{processed_data.get('qrs_count')} | 节律：{processed_data.get('rhythm_regularity')} | 质量：{processed_data.get('signal_quality')}"
+                + (f"（{'、'.join(quality_reasons_cn)}）" if quality_reasons_cn else "")
                 + (f" | 市电干扰：{mains} Hz" if mains else "")
                 + (f" | 高频噪声占比：{hf}" if hf is not None else "")
                 + (f" | 心率估计置信度：{hr_confidence}" if hr_confidence else "")
@@ -283,6 +294,8 @@ class LLMDiagnosisClient:
             "heart_rate_source": processed_data.get("heart_rate_source"),
             "sample_rate_hz": processed_data.get("sample_rate_hz"),
             "signal_quality": processed_data.get("signal_quality"),
+            "quality_flags": processed_data.get("quality_flags", []),
+            "quality_reasons_cn": processed_data.get("quality_reasons_cn", []),
         }
         return diagnosis
 
